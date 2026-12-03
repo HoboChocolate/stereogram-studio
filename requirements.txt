@@ -1,0 +1,7 @@
+# headless: the normal opencv-python wheel bundles its own Qt5 plugins and
+# points Qt at them on import, which stops PySide6 (Qt6) from starting.
+opencv-python-headless>=4.9
+PySide6>=6.6
+numpy>=1.24
+Pillow>=10.0
+onnxruntime>=1.17

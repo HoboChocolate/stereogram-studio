@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Stereogram Studio
+Comment=Make stereograms and 3D gifs from photographs
+Exec=__DIR__/run.sh
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;Photography;

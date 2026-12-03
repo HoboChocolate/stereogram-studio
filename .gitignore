@@ -1,0 +1,24 @@
+# virtual environment created by run.sh
+.venv/
+
+# python bytecode
+__pycache__/
+*.py[cod]
+
+# diagnostics written at runtime
+*.log
+session.log*
+
+# downloaded model weights (~100 MB, fetched on first use)
+models/
+*.onnx
+
+# editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# scratch output
+out/
