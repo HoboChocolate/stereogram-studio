@@ -13,8 +13,9 @@ from PySide6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer,
 from PySide6.QtGui import QFont, QImage, QPixmap
 
 from . import diagnostics
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QPushButton, QSizePolicy, QSlider, QVBoxLayout,
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QLayout, QPushButton, QScrollArea,
+                               QSizePolicy, QSlider, QSpinBox, QVBoxLayout,
                                QWidget)
 
 IMAGE_FILTER = ("Images (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp);;"
@@ -29,6 +30,47 @@ def to_pixmap(bgr: np.ndarray) -> QPixmap:
     h, w, _ = rgb.shape
     img = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
     return QPixmap.fromImage(img)
+
+
+# ------------------------------------------------- controls that don't spin
+
+class _NoWheel:
+    """Mixin: let the mouse wheel scroll the panel, not change the value.
+
+    Qt gives sliders, spin boxes and combo boxes a wheel handler, and they
+    take precedence over the scroll area they sit in. Rolling the wheel to
+    reach the bottom of a sidebar therefore drags whatever control happens
+    to be under the pointer -- brightness, contrast, convergence -- and
+    silently rewrites the picture on the way past.
+
+    Ignoring the event hands it to the scroll area instead, so the wheel
+    only ever scrolls. The controls are still adjustable by dragging, by
+    clicking the groove, and by arrow keys / Page Up / Page Down once
+    focused; `NoFocus` on the wheel also stops a stray roll from stealing
+    focus from whatever the keyboard was aimed at.
+    """
+
+    def wheelEvent(self, event):  # noqa: N802 -- Qt's spelling
+        event.ignore()
+
+
+class Slider(_NoWheel, QSlider):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        # Default is WheelFocus, which would focus the slider on a roll-past.
+        self.setFocusPolicy(Qt.StrongFocus)
+
+
+class SpinBox(_NoWheel, QSpinBox):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+
+class ComboBox(_NoWheel, QComboBox):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.setFocusPolicy(Qt.StrongFocus)
 
 
 # --------------------------------------------------------------- threading
@@ -120,10 +162,11 @@ class DropZone(QFrame):
 
     def __init__(self, caption: str, parent=None):
         super().__init__(parent)
+        self.setObjectName("dropzone")
         self.setAcceptDrops(True)
-        self.setFrameShape(QFrame.StyledPanel)
         self.setMinimumSize(190, 150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setCursor(Qt.PointingHandCursor)
         self.caption = caption
         self.path: Optional[str] = None
         self._pix: Optional[QPixmap] = None
@@ -132,24 +175,26 @@ class DropZone(QFrame):
         self.thumb = QLabel(alignment=Qt.AlignCenter)
         self.thumb.setMinimumHeight(104)
         self.title = QLabel(caption, alignment=Qt.AlignCenter)
-        f = QFont()
-        f.setBold(True)
-        self.title.setFont(f)
+        self.title.setObjectName("dropzone-title")
         self.name = QLabel("drop an image, or click to browse",
                            alignment=Qt.AlignCenter, wordWrap=True)
-        self.name.setStyleSheet("color: palette(mid);")
+        self.name.setObjectName("dropzone-name")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
         lay.addWidget(self.title)
         lay.addWidget(self.thumb, 1)
         lay.addWidget(self.name)
         self._restyle(False)
 
     def _restyle(self, hot: bool) -> None:
-        self.setStyleSheet(
-            "QFrame { border: 2px %s palette(%s); border-radius: 8px; }"
-            % (("solid", "highlight") if hot else ("dashed", "mid")))
+        """Flip the `hot` property the stylesheet keys off."""
+        self.setProperty("hot", "true" if hot else "false")
+        # Property selectors are only re-tested on an unpolish/polish cycle.
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
 
     # drag and drop
     def dragEnterEvent(self, e):
@@ -241,10 +286,10 @@ class Preview(QLabel):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("preview")
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumSize(420, 320)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setStyleSheet("background: #141414; border-radius: 6px;")
         self.setText("Load two images to begin")
 
         self._frames: list[QPixmap] = []
@@ -310,11 +355,11 @@ class ValueSlider(QWidget):
 
         self.caption = QLabel(label)
         self.readout = QLabel("")
+        self.readout.setObjectName("slider-readout")
         self.readout.setMinimumWidth(62)
         self.readout.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.readout.setStyleSheet("color: palette(mid);")
 
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = Slider(Qt.Horizontal)
         self.slider.setRange(0, self.steps)
         self.slider.valueChanged.connect(self._on_change)
 
@@ -325,8 +370,8 @@ class ValueSlider(QWidget):
         top.addWidget(self.readout)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 2, 0, 2)
-        lay.setSpacing(2)
+        lay.setContentsMargins(0, 3, 0, 3)
+        lay.setSpacing(3)
         lay.addLayout(top)
         lay.addWidget(self.slider)
 
@@ -362,16 +407,104 @@ class ValueSlider(QWidget):
         self.valueChanged.emit(self.value())
 
 
+# ----------------------------------------------------------------- panels
+
+class Section(QFrame):
+    """A titled card holding one column of related controls.
+
+    The sidebars are stacks of these. Grouping the controls visually is
+    what lets the panel be split in two without the halves looking
+    arbitrary, and it gives the eye somewhere to stop on the way down.
+    """
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("section")
+        self.title = QLabel(title.upper())
+        self.title.setObjectName("section-title")
+
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(7)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(13, 11, 13, 13)
+        outer.setSpacing(9)
+        outer.addWidget(self.title)
+        outer.addLayout(self.body)
+
+    def add(self, *items) -> "Section":
+        """Add widgets and/or layouts, in order."""
+        for item in items:
+            if isinstance(item, QLayout):
+                self.body.addLayout(item)
+            else:
+                self.body.addWidget(item)
+        return self
+
+    def add_row(self, label: str, *widgets) -> "Section":
+        """A caption on the left, controls on the right."""
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(QLabel(label))
+        row.addStretch(1)
+        for w in widgets:
+            row.addWidget(w)
+        self.body.addLayout(row)
+        return self
+
+    def add_note(self, text: str) -> QLabel:
+        """Small muted help text."""
+        lab = QLabel(text)
+        lab.setObjectName("hint")
+        lab.setWordWrap(True)
+        self.body.addWidget(lab)
+        return lab
+
+
+def sidebar(*sections, width: tuple[int, int] = (300, 400)) -> QScrollArea:
+    """Stack `sections` into a scrollable column.
+
+    Nothing inside reacts to the wheel (see `_NoWheel`), so rolling
+    anywhere over the column scrolls it and changes no values.
+    """
+    inner = QWidget()
+    col = QVBoxLayout(inner)
+    col.setContentsMargins(10, 10, 10, 10)
+    col.setSpacing(10)
+    for s in sections:
+        if isinstance(s, QLayout):
+            col.addLayout(s)
+        else:
+            col.addWidget(s)
+    col.addStretch(1)
+
+    area = QScrollArea()
+    area.setWidget(inner)
+    area.setWidgetResizable(True)
+    area.setFrameShape(QScrollArea.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    area.setMinimumWidth(width[0])
+    area.setMaximumWidth(width[1])
+    return area
+
+
 def heading(text: str) -> QLabel:
-    lab = QLabel(text)
+    """A bare section heading. Kept for anything not yet in a `Section`."""
+    lab = QLabel(text.upper())
+    lab.setObjectName("section-title")
     f = QFont()
     f.setBold(True)
     lab.setFont(f)
-    lab.setStyleSheet("margin-top: 8px;")
     return lab
 
 
-def action_button(text: str, slot: Callable) -> QPushButton:
+def action_button(text: str, slot: Callable, primary: bool = False) -> QPushButton:
     b = QPushButton(text)
     b.clicked.connect(slot)
+    b.setCursor(Qt.PointingHandCursor)
+    if primary:
+        # Keyed on by the stylesheet to fill the button with the accent.
+        b.setProperty("primary", "true")
     return b

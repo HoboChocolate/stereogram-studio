@@ -20,6 +20,25 @@ To put it in the applications menu:
 sed "s|__DIR__|$PWD|" stereogram-studio.desktop > ~/.local/share/applications/stereogram-studio.desktop
 ```
 
+## The interface
+
+Every tab is laid out the same way: a sidebar on the left for **what the
+picture looks like**, the image in the middle, and a sidebar on the right for
+**how the 3D is built and how it leaves here**. The controls are grouped into
+titled cards so each side stays short enough to take in at a glance.
+
+**Light and dark**, both built round the same blue. `Ctrl+T` switches; it is
+also under *View → Theme*. The choice is remembered between runs, and the
+first time you ever open the app it follows whatever your desktop is set to.
+
+Either sidebar can be put away when the screen is tight — `Ctrl+1` and
+`Ctrl+2`, or drag its edge shut and bring it back from the *View* menu.
+
+**The mouse wheel only ever scrolls.** Sliders, spin boxes and dropdowns
+deliberately ignore it, so running the wheel down a sidebar cannot drag a
+value on the way past and quietly change your picture. To set a control,
+drag it, click the groove, or focus it and use the arrow keys.
+
 ## The four tabs
 
 ### Stereo Pair
@@ -172,12 +191,16 @@ stereostudio/      the library — no Qt anywhere in here, so it scripts cleanly
   editing.py       crop, straighten, tone, and colour matching between eyes
   pair.py          the working object that ties it together
   cli.py           command line
-app/
-  main.py          the four tabs
-  widgets.py       drop zones, animating preview, threading
-  diagnostics.py   session log and hang watchdog
 app/               the desktop interface
+  main.py          the window, the four tabs, the menus
+  widgets.py       drop zones, preview, sliders, section cards, sidebars
+  theme.py         the light and dark palettes, and the stylesheet
+  diagnostics.py   session log and hang watchdog
 ```
+
+No colour is written anywhere but `theme.py`. Widgets take an object name and
+let the stylesheet paint them, which is why switching theme is one call and
+not a tour of every widget in the program.
 
 One thing worth knowing if you read the code: `align.robust_matches` and
 `align.disparity_matches` filter feature matches differently on purpose.

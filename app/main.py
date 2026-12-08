@@ -28,22 +28,20 @@ _scrub_cv2_qt_plugins()
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog,
-                               QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QMainWindow, QMessageBox, QPlainTextEdit,
-                               QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSpinBox, QSplitter, QTabWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog,
+                               QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QSplitter,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 from stereostudio import depth as DEPTH
 from stereostudio import editing, render, synth, textgen
 from stereostudio.imaging import fit_within, fit_width, load, save
 from stereostudio.pair import PairSettings, StereoPair
 
-from . import diagnostics
-from .widgets import (DropZone, Preview, ValueSlider, Worker, action_button,
-                      heading, to_pixmap)
+from . import diagnostics, theme
+from .widgets import (ComboBox, DropZone, Preview, Section, SpinBox,
+                      ValueSlider, Worker, action_button, sidebar)
 
 PREVIEW_WIDTH = 1100
 #: Long edge the originals are capped to. Well above anything a stereo card
@@ -78,14 +76,98 @@ class DepthProvider:
 DEPTHS = DepthProvider()
 
 
-def _scrollable(inner: QWidget) -> QScrollArea:
-    area = QScrollArea()
-    area.setWidget(inner)
-    area.setWidgetResizable(True)
-    area.setFrameShape(QScrollArea.NoFrame)
-    area.setMinimumWidth(320)
-    area.setMaximumWidth(400)
-    return area
+def _labelled(text: str, widget: QWidget, fill: bool = False) -> QWidget:
+    """A caption and a control on one line, as a single widget.
+
+    A widget rather than a layout so the pair can be enabled or disabled
+    together -- the caption greys out with the control it names.
+    """
+    holder = QWidget()
+    row = QHBoxLayout(holder)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(8)
+    row.addWidget(QLabel(text))
+    if fill:
+        row.addWidget(widget, 1)
+    else:
+        row.addStretch(1)
+        row.addWidget(widget)
+    return holder
+
+
+def _centre(*items) -> QWidget:
+    """The work area between the two sidebars."""
+    holder = QWidget()
+    col = QVBoxLayout(holder)
+    col.setContentsMargins(10, 10, 10, 10)
+    col.setSpacing(9)
+    for item, stretch in items:
+        if isinstance(item, (QVBoxLayout, QHBoxLayout)):
+            col.addLayout(item, stretch)
+        else:
+            col.addWidget(item, stretch)
+    return holder
+
+
+class StudioTab(QWidget):
+    """Shared shell for every tab: a status signal and a three-pane layout.
+
+    The controls used to live in one tall column on the right, which meant
+    scrolling past a dozen sliders to reach the export buttons. They are
+    split across two sidebars now -- broadly, what the picture looks like on
+    the left, how the 3-D is built and saved on the right -- so each side is
+    short enough to need little or no scrolling, and the image in the middle
+    gets the room it deserves.
+    """
+
+    status = Signal(str)
+
+    def _assemble(self, left, centre: QWidget, right) -> None:
+        self.left_panel, self.right_panel = left, right
+        split = QSplitter(Qt.Horizontal)
+        for pane in (left, centre, right):
+            if pane is not None:
+                split.addWidget(pane)
+        split.setStretchFactor(split.indexOf(centre), 1)
+        split.setChildrenCollapsible(True)
+        for pane in (left, right):
+            if pane is not None:
+                # Dragging a sidebar shut is a legitimate way to get room
+                # back on a small screen; the View menu brings it back.
+                split.setCollapsible(split.indexOf(pane), True)
+                split.setStretchFactor(split.indexOf(pane), 0)
+        self.centre_pane = centre
+        self.split = split
+        # Proportional hints; Qt scales them to the real width on show.
+        split.setSizes([330 if left else 0, 920, 330 if right else 0])
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(split)
+
+    def set_panel_visible(self, side: str, on: bool) -> None:
+        pane = self.left_panel if side == "left" else self.right_panel
+        if pane is None:
+            return
+        pane.setVisible(on)
+        if on:
+            # A pane the user had dragged shut comes back at zero width
+            # unless the splitter is handed fresh sizes.
+            QTimer.singleShot(0, self._balance)
+
+    def _balance(self) -> None:
+        """Give the sidebars what they ask for and the image the rest."""
+        sizes = []
+        for i in range(self.split.count()):
+            pane = self.split.widget(i)
+            if not pane.isVisible() or pane is self.centre_pane:
+                sizes.append(0)
+            else:
+                sizes.append(max(pane.minimumWidth(), 330))
+        sizes[self.split.indexOf(self.centre_pane)] = max(
+            360, self.split.width() - sum(sizes))
+        self.split.setSizes(sizes)
 
 
 def _ask_save(parent, caption: str, default: str, filt: str) -> str:
@@ -96,8 +178,7 @@ def _ask_save(parent, caption: str, default: str, filt: str) -> str:
 
 # ============================================================= stereo pair
 
-class PairTab(QWidget):
-    status = Signal(str)
+class PairTab(StudioTab):
 
     def __init__(self):
         super().__init__()
@@ -113,29 +194,30 @@ class PairTab(QWidget):
 
         self.verdict = QLabel("Drop two photographs of the same scene, "
                               "taken a few inches apart.")
+        self.verdict.setObjectName("verdict")
         self.verdict.setWordWrap(True)
         self.swap_btn = action_button("Swap left / right  (X)", self._swap)
         self.swap_btn.setEnabled(False)
         self.why = QLabel("")
+        self.why.setObjectName("hint")
         self.why.setWordWrap(True)
-        self.why.setStyleSheet("color: palette(mid); font-size: 11px;")
 
         self.preview = Preview()
 
-        self.view_mode = QComboBox()
+        self.view_mode = ComboBox()
         self.view_mode.addItems(["Side-by-side — parallel", "Side-by-side — cross-eyed",
                                  "Anaglyph (glasses)", "Wiggle animation",
                                  "Left eye only", "Right eye only"])
         self.view_mode.currentIndexChanged.connect(self._queue)
 
-        self.ana_mode = QComboBox()
+        self.ana_mode = ComboBox()
         self.ana_mode.addItems(list(render.ANAGLYPH_MODES))
         self.ana_mode.currentIndexChanged.connect(self._queue)
 
         self.wiggle_ms = ValueSlider("Wiggle speed", 40, 400, 120, 0, " ms")
         self.wiggle_ms.valueChanged.connect(
             lambda v: self.preview.set_interval(int(v)))
-        self.wiggle_extra = QSpinBox()
+        self.wiggle_extra = SpinBox()
         self.wiggle_extra.setRange(0, 8)
         self.wiggle_extra.setValue(0)
         self.wiggle_extra.valueChanged.connect(self._queue)
@@ -151,7 +233,7 @@ class PairTab(QWidget):
 
         self.convergence = ValueSlider("Convergence (stereo window)", -120, 120, 0, 0, " px")
         self.convergence.valueChanged.connect(self._queue)
-        self.conv_where = QComboBox()
+        self.conv_where = ComboBox()
         self.conv_where.addItems(["nearest point at window", "scene centred",
                                   "everything floats forward"])
 
@@ -173,22 +255,25 @@ class PairTab(QWidget):
         self.sl_straighten.valueChanged.connect(self._queue)
 
         # card style
-        self.sp_width = QSpinBox()
+        self.sp_width = SpinBox()
         self.sp_width.setRange(200, 8000)
         self.sp_width.setValue(1000)
         self.sp_width.setSingleStep(50)
-        self.sp_gutter = QSpinBox()
+        self.sp_width.setSuffix(" px")
+        self.sp_gutter = SpinBox()
         self.sp_gutter.setRange(0, 80)
         self.sp_gutter.setValue(8)
-        self.sp_border = QSpinBox()
+        self.sp_gutter.setSuffix(" px")
+        self.sp_border = SpinBox()
         self.sp_border.setRange(0, 12)
         self.sp_border.setValue(1)
+        self.sp_border.setSuffix(" px")
         for s in (self.sp_width, self.sp_gutter, self.sp_border):
             s.valueChanged.connect(self._queue)
 
         self.comfort = QLabel("")
+        self.comfort.setObjectName("warn")
         self.comfort.setWordWrap(True)
-        self.comfort.setStyleSheet("color: #b8860b;")
 
         self._build()
         self._debounce = QTimer(self)
@@ -198,76 +283,57 @@ class PairTab(QWidget):
 
     # ------------------------------------------------------------- layout
     def _build(self) -> None:
+        # ---- left: everything about how the photographs themselves look
+        colour = Section("Light & colour").add(
+            self.sl_bright, self.sl_contrast, self.sl_sat, self.sl_warm,
+            self.sl_gamma, self.cb_levels)
+        detail = Section("Detail & framing").add(
+            self.sl_sharp, self.sl_straighten)
+        matching = Section("Matching the pair").add(
+            self.auto_align, self.exposure)
+        matching.add_note("Both eyes get the same treatment, so the pair stays "
+                          "consistent.")
+
+        # ---- right: how the 3-D is built from them, and how it leaves here
+        self.ana_row = _labelled("Anaglyph style", self.ana_mode, fill=True)
+        self.wiggle_row = _labelled("Extra frames", self.wiggle_extra)
+        view = Section("View").add(
+            self.view_mode, self.ana_row, self.wiggle_ms, self.wiggle_row,
+            self.wiggle_smooth)
+
+        window = Section("Stereo window").add(
+            self.convergence, self.conv_where, self.b_auto_conv)
+
+        card = Section("Stereo card")
+        card.add_row("Total width", self.sp_width)
+        card.add_row("Gutter", self.sp_gutter)
+        card.add_row("Border", self.sp_border)
+
+        export = Section("Export").add(
+            action_button("Save stereo card…", self._save_card, primary=True),
+            action_button("Save anaglyph…", self._save_anaglyph),
+            action_button("Save wiggle GIF…", self._save_gif),
+            action_button("Save left / right separately…", self._save_eyes))
+
         drops = QHBoxLayout()
+        drops.setSpacing(9)
         drops.addWidget(self.drop_a)
         drops.addWidget(self.drop_b)
 
-        left = QVBoxLayout()
-        left.addLayout(drops)
-        left.addWidget(self.verdict)
-        left.addWidget(self.swap_btn)
-        left.addWidget(self.why)
-        left.addWidget(self.preview, 1)
-        left.addWidget(self.comfort)
-        left_w = QWidget()
-        left_w.setLayout(left)
+        self._view_changed(self.view_mode.currentIndex())
+        self.view_mode.currentIndexChanged.connect(self._view_changed)
 
-        panel = QVBoxLayout()
-        panel.addWidget(heading("View"))
-        panel.addWidget(self.view_mode)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Anaglyph style"))
-        row.addWidget(self.ana_mode, 1)
-        panel.addLayout(row)
-        panel.addWidget(self.wiggle_ms)
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("Extra wiggle frames"))
-        row2.addWidget(self.wiggle_extra)
-        panel.addLayout(row2)
-        panel.addWidget(self.wiggle_smooth)
+        self._assemble(
+            sidebar(colour, detail, matching),
+            _centre((drops, 0), (self.verdict, 0), (self.swap_btn, 0),
+                    (self.why, 0), (self.preview, 1), (self.comfort, 0)),
+            sidebar(view, window, card, export))
 
-        panel.addWidget(heading("Geometry"))
-        panel.addWidget(self.auto_align)
-        panel.addWidget(self.convergence)
-        panel.addWidget(self.conv_where)
-        panel.addWidget(self.b_auto_conv)
-
-        panel.addWidget(heading("Matching"))
-        panel.addWidget(self.exposure)
-
-        panel.addWidget(heading("Adjust both eyes"))
-        for s in (self.sl_bright, self.sl_contrast, self.sl_sat, self.sl_warm,
-                  self.sl_gamma, self.sl_sharp, self.sl_straighten):
-            panel.addWidget(s)
-        panel.addWidget(self.cb_levels)
-
-        style_box = QGroupBox("Stereo card")
-        grid = QGridLayout(style_box)
-        grid.addWidget(QLabel("Total width"), 0, 0)
-        grid.addWidget(self.sp_width, 0, 1)
-        grid.addWidget(QLabel("Gutter"), 1, 0)
-        grid.addWidget(self.sp_gutter, 1, 1)
-        grid.addWidget(QLabel("Border"), 2, 0)
-        grid.addWidget(self.sp_border, 2, 1)
-        panel.addWidget(style_box)
-
-        panel.addWidget(heading("Export"))
-        panel.addWidget(action_button("Save stereo card…", self._save_card))
-        panel.addWidget(action_button("Save anaglyph…", self._save_anaglyph))
-        panel.addWidget(action_button("Save wiggle GIF…", self._save_gif))
-        panel.addWidget(action_button("Save left / right separately…", self._save_eyes))
-        panel.addStretch(1)
-
-        inner = QWidget()
-        inner.setLayout(panel)
-
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(left_w)
-        split.addWidget(_scrollable(inner))
-        split.setStretchFactor(0, 1)
-
-        lay = QHBoxLayout(self)
-        lay.addWidget(split)
+    def _view_changed(self, index: int) -> None:
+        """Grey out the controls the current view has no use for."""
+        self.ana_row.setEnabled(index == 2)
+        for w in (self.wiggle_ms, self.wiggle_row, self.wiggle_smooth):
+            w.setEnabled(index == 3)
 
     # ------------------------------------------------------------- loading
     def _sources_changed(self, _path: str) -> None:
@@ -528,8 +594,7 @@ class PairTab(QWidget):
 
 # ============================================================= single photo
 
-class SingleTab(QWidget):
-    status = Signal(str)
+class SingleTab(StudioTab):
 
     def __init__(self):
         super().__init__()
@@ -542,30 +607,31 @@ class SingleTab(QWidget):
         self.preview = Preview()
 
         self.model_label = QLabel()
+        self.model_label.setObjectName("hint")
         self.model_btn = action_button("Download depth model (~100 MB, once)",
-                                       self._download)
+                                       self._download, primary=True)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
 
-        self.fallback = QComboBox()
+        self.fallback = ComboBox()
         self.fallback.addItems(["bottom nearer", "top nearer", "centre nearer", "flat"])
         self.fallback.currentIndexChanged.connect(self._recompute_depth)
 
         self.strength = ValueSlider("Depth strength", 0.05, 1.0, 0.45, 2)
         self.conv = ValueSlider("Convergence", 0.0, 1.0, 0.45, 2)
-        self.frames = QSpinBox()
+        self.frames = SpinBox()
         self.frames.setRange(2, 32)
         self.frames.setValue(12)
         self.speed = ValueSlider("Speed", 40, 300, 90, 0, " ms")
         self.speed.valueChanged.connect(lambda v: self.preview.set_interval(int(v)))
-        self.path_mode = QComboBox()
+        self.path_mode = ComboBox()
         self.path_mode.addItems(["sine (smooth rock)", "triangle", "pingpong (hard cut)"])
         for widget in (self.strength, self.conv):
             widget.valueChanged.connect(self._queue)
         self.frames.valueChanged.connect(self._queue)
         self.path_mode.currentIndexChanged.connect(self._queue)
 
-        self.view = QComboBox()
+        self.view = ComboBox()
         self.view.addItems(["Wiggle animation", "Anaglyph", "Side-by-side — parallel",
                             "Depth map"])
         self.view.currentIndexChanged.connect(self._queue)
@@ -578,47 +644,28 @@ class SingleTab(QWidget):
         self._debounce.timeout.connect(self._render)
 
     def _build(self) -> None:
-        left = QVBoxLayout()
-        left.addWidget(self.drop)
-        left.addWidget(self.preview, 1)
-        lw = QWidget()
-        lw.setLayout(left)
+        # ---- left: where the depth comes from and how deep it goes
+        source = Section("Depth source").add(
+            self.model_label, self.model_btn, self.progress,
+            _labelled("Without a model, assume", self.fallback, fill=True))
 
-        p = QVBoxLayout()
-        p.addWidget(heading("Depth source"))
-        p.addWidget(self.model_label)
-        p.addWidget(self.model_btn)
-        p.addWidget(self.progress)
-        p.addWidget(QLabel("If no model: assume"))
-        p.addWidget(self.fallback)
+        shape = Section("Depth shape").add(self.strength, self.conv)
+        shape.add_note("Strength is how far the eyes move apart; convergence "
+                       "sets what sits at the screen.")
 
-        p.addWidget(heading("Motion"))
-        p.addWidget(self.strength)
-        p.addWidget(self.conv)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Frames"))
-        row.addWidget(self.frames)
-        p.addLayout(row)
-        p.addWidget(self.speed)
-        p.addWidget(self.path_mode)
+        # ---- right: the animation and the output
+        motion = Section("Motion").add(
+            _labelled("Frames", self.frames), self.speed, self.path_mode)
+        view = Section("View").add(self.view)
+        export = Section("Export").add(
+            action_button("Save 3D GIF…", self._save_gif, primary=True),
+            action_button("Save stereo card…", self._save_card),
+            action_button("Save anaglyph…", self._save_anaglyph))
 
-        p.addWidget(heading("View"))
-        p.addWidget(self.view)
-
-        p.addWidget(heading("Export"))
-        p.addWidget(action_button("Save 3D GIF…", self._save_gif))
-        p.addWidget(action_button("Save stereo card…", self._save_card))
-        p.addWidget(action_button("Save anaglyph…", self._save_anaglyph))
-        p.addStretch(1)
-        inner = QWidget()
-        inner.setLayout(p)
-
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(lw)
-        split.addWidget(_scrollable(inner))
-        split.setStretchFactor(0, 1)
-        lay = QHBoxLayout(self)
-        lay.addWidget(split)
+        self._assemble(
+            sidebar(source, shape),
+            _centre((self.drop, 0), (self.preview, 1)),
+            sidebar(motion, view, export))
 
     def _refresh_model_label(self) -> None:
         if DEPTHS.ready():
@@ -767,8 +814,7 @@ class SingleTab(QWidget):
 
 # ==================================================================== text
 
-class TextTab(QWidget):
-    status = Signal(str)
+class TextTab(StudioTab):
 
     def __init__(self):
         super().__init__()
@@ -776,10 +822,10 @@ class TextTab(QWidget):
         self.pattern: np.ndarray | None = None
 
         self.text = QPlainTextEdit("HOBO\nCHOCOLATE")
-        self.text.setMaximumHeight(90)
+        self.text.setMaximumHeight(96)
         self.text.textChanged.connect(self._queue)
 
-        self.kind = QComboBox()
+        self.kind = ComboBox()
         self.kind.addItems(["Magic-Eye autostereogram", "Floating 3D text (stereo card)",
                             "Floating 3D text (anaglyph)"])
         self.kind.currentIndexChanged.connect(self._queue)
@@ -793,7 +839,7 @@ class TextTab(QWidget):
         for s in (self.sep, self.mu, self.bevel, self.soft):
             s.valueChanged.connect(self._queue)
 
-        self.colours = QComboBox()
+        self.colours = ComboBox()
         self.colours.addItems(["full colour dots", "black & white dots",
                                "texture image…"])
         self.colours.currentIndexChanged.connect(self._colours_changed)
@@ -803,14 +849,15 @@ class TextTab(QWidget):
         self.cross = QCheckBox("For cross-eyed viewing")
         self.cross.toggled.connect(self._queue)
 
-        self.w = QSpinBox()
+        self.w = SpinBox()
         self.w.setRange(300, 4000)
         self.w.setValue(1000)
-        self.h = QSpinBox()
+        self.h = SpinBox()
         self.h.setRange(200, 4000)
         self.h.setValue(650)
         for s in (self.w, self.h):
             s.setSingleStep(50)
+            s.setSuffix(" px")
             s.valueChanged.connect(self._queue)
 
         self._build()
@@ -821,44 +868,27 @@ class TextTab(QWidget):
         self._queue()
 
     def _build(self) -> None:
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Text (one line per row)"))
-        left.addWidget(self.text)
-        left.addWidget(self.preview, 1)
-        lw = QWidget()
-        lw.setLayout(left)
+        # ---- left: the words and how they are drawn
+        words = Section("Words").add(self.text)
+        words.add_note("One line per row.")
 
-        p = QVBoxLayout()
-        p.addWidget(heading("Kind"))
-        p.addWidget(self.kind)
-        p.addWidget(heading("Size"))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Width"))
-        row.addWidget(self.w)
-        row.addWidget(QLabel("Height"))
-        row.addWidget(self.h)
-        p.addLayout(row)
-        p.addWidget(heading("Stereogram"))
-        p.addWidget(self.sep)
-        p.addWidget(self.mu)
-        p.addWidget(self.colours)
-        p.addWidget(self.dots)
-        p.addWidget(self.cross)
-        p.addWidget(heading("Lettering"))
-        p.addWidget(self.bevel)
-        p.addWidget(self.soft)
-        p.addWidget(heading("Export"))
-        p.addWidget(action_button("Save…", self._save))
-        p.addStretch(1)
-        inner = QWidget()
-        inner.setLayout(p)
+        lettering = Section("Lettering").add(self.bevel, self.soft)
 
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(lw)
-        split.addWidget(_scrollable(inner))
-        split.setStretchFactor(0, 1)
-        lay = QHBoxLayout(self)
-        lay.addWidget(split)
+        canvas = Section("Canvas")
+        canvas.add_row("Width", self.w)
+        canvas.add_row("Height", self.h)
+
+        # ---- right: how it becomes a stereogram, and the output
+        kind = Section("Kind").add(self.kind)
+        stereo = Section("Stereogram").add(
+            self.sep, self.mu, self.colours, self.dots, self.cross)
+        export = Section("Export").add(
+            action_button("Save…", self._save, primary=True))
+
+        self._assemble(
+            sidebar(words, lettering, canvas),
+            _centre((self.preview, 1)),
+            sidebar(kind, stereo, export))
 
     def _colours_changed(self, idx: int) -> None:
         if idx == 2:
@@ -917,58 +947,50 @@ class TextTab(QWidget):
 
 # =========================================================== contact sheet
 
-class SheetTab(QWidget):
-    status = Signal(str)
+class SheetTab(StudioTab):
 
     def __init__(self):
         super().__init__()
         self.cards: list[np.ndarray] = []
         self.preview = Preview()
+        self.preview.clear_view("No cards added yet.")
 
-        self.cols = QSpinBox()
+        self.cols = SpinBox()
         self.cols.setRange(1, 4)
         self.cols.setValue(1)
-        self.pw = QSpinBox()
+        self.pw = SpinBox()
         self.pw.setRange(300, 6000)
         self.pw.setValue(1700)
-        self.ph = QSpinBox()
+        self.pw.setSuffix(" px")
+        self.ph = SpinBox()
         self.ph.setRange(300, 8000)
         self.ph.setValue(2200)
+        self.ph.setSuffix(" px")
         for s in (self.cols, self.pw, self.ph):
             s.setSingleStep(50)
             s.valueChanged.connect(self._render)
 
         self.listing = QLabel("No cards added yet.")
+        self.listing.setObjectName("hint")
         self.listing.setWordWrap(True)
 
-        p = QVBoxLayout()
-        p.addWidget(heading("Cards"))
-        p.addWidget(action_button("Add finished stereo cards…", self._add))
-        p.addWidget(action_button("Clear", self._clear))
-        p.addWidget(self.listing)
-        p.addWidget(heading("Page"))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Columns"))
-        row.addWidget(self.cols)
-        p.addLayout(row)
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("Width"))
-        row2.addWidget(self.pw)
-        row2.addWidget(QLabel("Height"))
-        row2.addWidget(self.ph)
-        p.addLayout(row2)
-        p.addWidget(heading("Export"))
-        p.addWidget(action_button("Save sheet…", self._save))
-        p.addStretch(1)
-        inner = QWidget()
-        inner.setLayout(p)
+        cards = Section("Cards").add(
+            action_button("Add finished stereo cards…", self._add, primary=True),
+            action_button("Clear", self._clear),
+            self.listing)
 
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.preview)
-        split.addWidget(_scrollable(inner))
-        split.setStretchFactor(0, 1)
-        lay = QHBoxLayout(self)
-        lay.addWidget(split)
+        page = Section("Page")
+        page.add_row("Columns", self.cols)
+        page.add_row("Width", self.pw)
+        page.add_row("Height", self.ph)
+
+        export = Section("Export").add(
+            action_button("Save sheet…", self._save, primary=True))
+
+        self._assemble(
+            sidebar(cards),
+            _centre((self.preview, 1)),
+            sidebar(page, export))
 
     def _add(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -1017,9 +1039,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(1320, 880)
+        # Three panes need more room across than the old two did.
+        self.resize(1460, 920)
+        self.setMinimumSize(880, 600)
 
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
         self.pair_tab = PairTab()
         self.single_tab = SingleTab()
         self.text_tab = TextTab()
@@ -1030,7 +1055,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.sheet_tab, "Contact Sheet")
         self.setCentralWidget(self.tabs)
 
-        for t in (self.pair_tab, self.single_tab, self.text_tab, self.sheet_tab):
+        for t in self._tabs():
             t.status.connect(self.statusBar().showMessage)
         self.statusBar().showMessage("Ready.")
 
@@ -1047,6 +1072,81 @@ class MainWindow(QMainWindow):
         swap.setShortcut(QKeySequence("X"))
         swap.triggered.connect(self.pair_tab._swap)
         self.addAction(swap)
+        self._swap_action = swap
+
+        # Last: the View menu lists the swap action above.
+        self._menus()
+
+    # ------------------------------------------------------------- menus
+    def _tabs(self) -> tuple:
+        return (self.pair_tab, self.single_tab, self.text_tab, self.sheet_tab)
+
+    def _menus(self) -> None:
+        bar = self.menuBar()
+
+        file_menu = bar.addMenu("&File")
+        quit_action = QAction("&Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        view = bar.addMenu("&View")
+
+        appearance = view.addMenu("&Theme")
+        self._theme_actions = {}
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for name in theme.NAMES:
+            act = QAction(name.capitalize(), self, checkable=True)
+            act.setChecked(theme.current() == name)
+            act.triggered.connect(lambda _c, n=name: self._set_theme(n))
+            group.addAction(act)
+            appearance.addAction(act)
+            self._theme_actions[name] = act
+
+        flip = QAction("Switch light / dark", self)
+        flip.setShortcut(QKeySequence("Ctrl+T"))
+        flip.triggered.connect(lambda: self._set_theme(theme.other()))
+        view.addAction(flip)
+
+        view.addSeparator()
+        for side, key, label in (("left", "Ctrl+1", "Show &left panel"),
+                                 ("right", "Ctrl+2", "Show &right panel")):
+            act = QAction(label, self, checkable=True)
+            act.setChecked(True)
+            act.setShortcut(QKeySequence(key))
+            act.toggled.connect(lambda on, s=side: self._show_panels(s, on))
+            view.addAction(act)
+
+        view.addSeparator()
+        view.addAction(self._swap_action)
+
+        help_menu = bar.addMenu("&Help")
+        about = QAction("&About Stereogram Studio", self)
+        about.triggered.connect(self._about)
+        help_menu.addAction(about)
+
+    def _set_theme(self, name: str) -> None:
+        theme.apply(QApplication.instance(), name)
+        theme.remember(name)
+        act = self._theme_actions.get(name)
+        if act is not None and not act.isChecked():
+            act.setChecked(True)
+        self.statusBar().showMessage(f"{name.capitalize()} theme.", 2000)
+
+    def _show_panels(self, side: str, on: bool) -> None:
+        for t in self._tabs():
+            t.set_panel_visible(side, on)
+
+    def _about(self) -> None:
+        QMessageBox.about(
+            self, f"About {APP_NAME}",
+            f"<h3>{APP_NAME}</h3>"
+            "<p>Stereograms, anaglyphs and 3-D GIFs from a pair of "
+            "photographs, a single photograph, or typed text.</p>"
+            "<p>Built with Claude for hobochocolate.com.<br>"
+            "<a href='https://hobochocolate.com/stereogram-studio'>"
+            "hobochocolate.com/stereogram-studio</a></p>")
 
 
 def main() -> int:
@@ -1065,6 +1165,10 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName("HoboChocolate")
+    # Before the window is built, so nothing is drawn in the wrong colours.
+    theme.apply(app, theme.saved())
     win = MainWindow()
     win.show()
     diagnostics.note(f"window shown; logging to {log_path}")
