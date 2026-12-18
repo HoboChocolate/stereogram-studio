@@ -210,3 +210,7 @@ exactly what moves differently from the background. That is right for
 alignment and wrong for measuring depth, so anything that needs depth uses
 `disparity_matches`, which only enforces vertical consistency and leaves
 horizontal disparity free.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
