@@ -5,6 +5,7 @@
     python -m stereostudio.cli wiggle a.jpg b.jpg -o out.gif --ms 120
     python -m stereostudio.cli photo3d photo.jpg -o out.gif --frames 14
     python -m stereostudio.cli text "HELLO" -o magiceye.png
+    python -m stereostudio.cli press a.jpg b.jpg -o folder
     python -m stereostudio.cli sheet card1.jpg card2.jpg -o sheet.jpg --columns 2
 """
 from __future__ import annotations
@@ -43,6 +44,56 @@ def _build_pair(args):
         print(f"  align: {pair.align_report.note}")
         print(f"  convergence: {conv:+.1f}px")
     return pair
+
+
+def _press(args) -> int:
+    """Everything a viewer needs to let people look around in a pair.
+
+    Talks to whoever started it in lines of JSON: {"step": ...} as it goes,
+    then {"done": ...} or {"error": ...}.
+    """
+    import json
+
+    from . import glide
+
+    def say(**kw):
+        print(json.dumps(kw), flush=True)
+
+    if len(args.photos) > 2:
+        say(error="Choose two photos, or one finished side-by-side card.")
+        return 1
+    try:
+        say(step="Opening the photos")
+        images = [load(p).bgr for p in args.photos]
+    except Exception:
+        say(error="One of those files is not a photo Stereogram Studio can open.")
+        return 1
+    if len(images) == 1:
+        h, w = images[0].shape[:2]
+        if w < h * 1.6:
+            say(error="That is a single photo. Choose the left and right photos "
+                      "together, or one finished side-by-side card.")
+            return 1
+        images = list(render.split_card(images[0]))
+    a, b = images
+    pair = glide.build(a, b, a_is_left=args.first != "right",
+                       keep_order=args.first is not None,
+                       step=lambda s: say(step=s))
+    if pair is None:
+        say(error="Those two photos don't line up well enough to make a 3D picture. "
+                  "Are they the same scene, taken a small step apart?")
+        return 1
+    say(step="Saving")
+    os.makedirs(args.out, exist_ok=True)
+    save(pair.left, os.path.join(args.out, "left.jpg"), 88)
+    save(pair.right, os.path.join(args.out, "right.jpg"), 88)
+    for name, img in zip(("depth-left.png", "depth-right.png"), pair.depth_images()):
+        cv2.imwrite(os.path.join(args.out, name), img)
+    h, w = pair.left.shape[:2]
+    say(done=dict(w=w, h=h, lo=round(pair.lo, 2), hi=round(pair.hi, 2),
+                  pivot=round(pair.pivot, 2), share=round(pair.share, 3),
+                  first="right" if pair.swapped else "left", sure=pair.sure))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,6 +176,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--columns", type=int, default=1)
     s.add_argument("--page", default="1700x2200")
 
+    pr = add("press", help="depth files for HoboPress's 3D photo viewer")
+    pr.add_argument("photos", nargs="+", help="two photos, or one side-by-side card")
+    pr.add_argument("-o", "--out", required=True, help="folder to write into")
+    pr.add_argument("--first", choices=["left", "right"],
+                    help="which eye the first photo is (default: work it out)")
+
     sub.add_parser("fetch-model", help="download the depth model now")
 
     args = ap.parse_args(argv)
@@ -136,6 +193,9 @@ def main(argv: list[str] | None = None) -> int:
             progress=lambda f, m: print(f"\r{m}", end="", flush=True))
         print(f"\nModel at {path}")
         return 0
+
+    if args.cmd == "press":
+        return _press(args)
 
     if args.cmd in ("card", "anaglyph", "wiggle", "detect"):
         if not args.quiet:
